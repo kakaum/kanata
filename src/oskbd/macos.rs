@@ -1078,6 +1078,8 @@ fn set_hid_caps_lock_state(state: bool) -> io::Result<()> {
 pub struct KbdOut {
     output_pressed_since: HashMap<OsCode, Instant>,
     caps_lock_state: Option<bool>,
+    trackpoint_pos: Option<(CGPoint, Instant)>,
+    trackpoint_buttons: u8,
 }
 
 /// Treat a sink-disconnect from the processing thread as a non-fatal drop.
@@ -1108,6 +1110,8 @@ impl KbdOut {
         Ok(KbdOut {
             output_pressed_since: HashMap::default(),
             caps_lock_state: get_hid_caps_lock_state(),
+            trackpoint_pos: None,
+            trackpoint_buttons: 0,
         })
     }
 
@@ -1130,6 +1134,127 @@ impl KbdOut {
     }
 
     pub fn write(&mut self, event: InputEvent) -> Result<(), io::Error> {
+        // TrackPoint physical mouse buttons.
+        // HID Usage Page 9: 1=Left, 2=Right, 3=Middle.
+        if event.device_hash == 0xB263C79EEC44D358 && event.page == 9 {
+            let button = match event.code {
+                1 => Some((Btn::Left, 1u8)),
+                2 => Some((Btn::Right, 2u8)),
+                3 => Some((Btn::Mid, 4u8)),
+                _ => None,
+            };
+
+            if let Some((button, mask)) = button {
+                let down = event.value != 0;
+                let was_down = self.trackpoint_buttons & mask != 0;
+
+                log::info!(
+                    "TrackPoint button: code={} down={} previous={}",
+                    event.code, down, was_down
+                );
+
+                if down != was_down {
+                    self.button_action(button, down)?;
+                    if down {
+                        self.trackpoint_buttons |= mask;
+                    } else {
+                        self.trackpoint_buttons &= !mask;
+                    }
+                }
+
+                return Ok(());
+            }
+        }
+        // Diagnostic: route TrackPoint X/Y through CoreGraphics.
+        if event.device_hash == 0xB263C79EEC44D358 && event.page == 1 {
+            match event.code {
+                48 | 49 => {
+                    let delta = event.value as i64;
+
+                    if delta != 0 {
+                        if !(-1000..=1000).contains(&delta) {
+                            log::warn!("Unexpected TrackPoint delta: {delta}");
+                            return Ok(());
+                        }
+
+                        let now = Instant::now();
+
+                        let current = match self.trackpoint_pos {
+                            Some((pos, time))
+                                if now.duration_since(time)
+                                    < Duration::from_millis(100) => pos,
+                            _ => Self::make_event()?.location(),
+                        };
+
+                        let dx = if event.code == 48 { delta } else { 0 };
+                        let dy = if event.code == 49 { delta } else { 0 };
+
+                        let target = CGPoint::new(
+                            current.x + dx as CGFloat,
+                            current.y + dy as CGFloat,
+                        );
+
+                        let pressed =
+                            Self::pressed_buttons() | self.trackpoint_buttons as usize;
+
+                        let (event_type, mouse_button) = if pressed & 1 != 0 {
+                            (CGEventType::LeftMouseDragged, CGMouseButton::Left)
+                        } else if pressed & 2 != 0 {
+                            (CGEventType::RightMouseDragged, CGMouseButton::Right)
+                        } else {
+                            (CGEventType::MouseMoved, CGMouseButton::Left)
+                        };
+
+                        let mouse = CGEvent::new_mouse_event(
+                            Self::make_event_source()?,
+                            event_type,
+                            target,
+                            mouse_button,
+                        ).map_err(|_| {
+                            io::Error::other("Failed to create TrackPoint mouse event")
+                        })?;
+
+                        mouse.set_integer_value_field(
+                            EventField::MOUSE_EVENT_DELTA_X, dx
+                        );
+                        mouse.set_integer_value_field(
+                            EventField::MOUSE_EVENT_DELTA_Y, dy
+                        );
+
+                        mouse.post(CGEventTapLocation::HID);
+                        self.trackpoint_pos = Some((target, now));
+                    }
+
+                    return Ok(());
+                }
+                56 => {
+                    // TrackPoint HID Wheel (Usage Page 1, Usage 0x38).
+                    let ticks = event.value as i64;
+
+                    if ticks != 0 {
+                        if !(-127..=127).contains(&ticks) {
+                            log::warn!("TrackPoint wheel delta out of range: {ticks}");
+                        } else {
+                            log::info!("TrackPoint wheel delta: {ticks}");
+
+                            let direction = if ticks > 0 {
+                                MWheelDirection::Down
+                            } else {
+                                MWheelDirection::Up
+                            };
+
+                            self.scroll(
+                                direction,
+                                ticks.unsigned_abs() as u16,
+                            )?;
+                        }
+                    }
+
+                    return Ok(());
+                },
+                _ => {}
+            }
+        }
         if event.page == 0x07 && event.code == 0x39 {
             log::debug!("Caps Lock output: using IOHIDSetModifierLockState path for {event:?}");
             return self.write_caps_lock(event.value);
