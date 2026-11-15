@@ -1080,6 +1080,8 @@ pub struct KbdOut {
     caps_lock_state: Option<bool>,
     trackpoint_pos: Option<(CGPoint, Instant)>,
     trackpoint_buttons: u8,
+    trackpoint_last_click: Option<(u32, Instant, CGPoint, i64)>,
+    trackpoint_active_click_count: [i64; 2],
 }
 
 /// Treat a sink-disconnect from the processing thread as a non-fatal drop.
@@ -1112,6 +1114,8 @@ impl KbdOut {
             caps_lock_state: get_hid_caps_lock_state(),
             trackpoint_pos: None,
             trackpoint_buttons: 0,
+            trackpoint_last_click: None,
+            trackpoint_active_click_count: [1, 1],
         })
     }
 
@@ -1130,6 +1134,106 @@ impl KbdOut {
         // LED on the physical keyboard.
         set_hid_caps_lock_state(next_state)?;
         self.caps_lock_state = Some(next_state);
+        Ok(())
+    }
+
+    // Preserve native multi-click semantics for TrackPoint buttons.
+    fn trackpoint_multiclick(
+        &mut self,
+        code: u32,
+        down: bool,
+    ) -> Result<(), io::Error> {
+        let (event_type, mouse_button, index) = match (code, down) {
+            (1, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left, 0),
+            (1, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left, 0),
+            (2, true) => (CGEventType::RightMouseDown, CGMouseButton::Right, 1),
+            (2, false) => (CGEventType::RightMouseUp, CGMouseButton::Right, 1),
+            _ => return Err(io::Error::other("Invalid TrackPoint button")),
+        };
+
+        let now = Instant::now();
+
+        let position = match self.trackpoint_pos {
+            Some((pos, time))
+                if now.duration_since(time) < Duration::from_millis(100) => pos,
+            _ => Self::make_event()?.location(),
+        };
+
+        let mut click_count = self.trackpoint_active_click_count[index].max(1);
+
+        if down {
+            // Follow the user-configured macOS double-click interval.
+            let interval: f64 = objc::runtime::Class::get("NSEvent")
+                .map(|class| unsafe {
+                    let value: f64 = objc::msg_send![class, doubleClickInterval];
+                    value
+                })
+                .unwrap_or(0.5);
+
+            const SLOP_PX: CGFloat = 5.0;
+
+            click_count = match self.trackpoint_last_click {
+                Some((previous_code, previous_time, previous_position, count))
+                    if previous_code == code
+                        && now.duration_since(previous_time).as_secs_f64()
+                            <= interval
+                        && (previous_position.x - position.x).abs()
+                            <= SLOP_PX
+                        && (previous_position.y - position.y).abs()
+                            <= SLOP_PX =>
+                {
+                    count.saturating_add(1)
+                }
+                _ => 1,
+            };
+
+            self.trackpoint_last_click = Some((
+                code,
+                now,
+                position,
+                click_count,
+            ));
+
+            self.trackpoint_active_click_count[index] = click_count;
+        } else {
+            // A drag must not carry over into the next click sequence.
+            if let Some((previous_code, _, press_position, _)) =
+                self.trackpoint_last_click
+            {
+                if previous_code == code
+                    && ((press_position.x - position.x).abs() > 5.0
+                        || (press_position.y - position.y).abs() > 5.0)
+                {
+                    click_count = 0;
+                    self.trackpoint_last_click = None;
+                }
+            }
+        }
+
+        let mouse = CGEvent::new_mouse_event(
+            Self::make_event_source()?,
+            event_type,
+            position,
+            mouse_button,
+        )
+        .map_err(|_| {
+            io::Error::other("Failed to create TrackPoint click event")
+        })?;
+
+        mouse.set_integer_value_field(
+            EventField::MOUSE_EVENT_CLICK_STATE,
+            click_count,
+        );
+
+        mouse.post(CGEventTapLocation::HID);
+
+        log::debug!(
+            "TrackPoint click: code={} down={} click_count={}",
+            code,
+            down,
+            click_count
+        );
+
         Ok(())
     }
 
@@ -1154,7 +1258,11 @@ impl KbdOut {
                 );
 
                 if down != was_down {
-                    self.button_action(button, down)?;
+                    if event.code == 1 || event.code == 2 {
+                        self.trackpoint_multiclick(event.code, down)?;
+                    } else {
+                        self.button_action(button, down)?;
+                    }
                     if down {
                         self.trackpoint_buttons |= mask;
                     } else {
