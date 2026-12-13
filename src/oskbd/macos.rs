@@ -17,7 +17,7 @@ use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::base::CGFloat;
-use core_graphics::display::{CGDisplay, CGPoint};
+use core_graphics::display::{CGDisplay, CGPoint, CGRect};
 use core_graphics::event::{
     CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
     CGMouseButton, EventField,
@@ -1137,6 +1137,74 @@ impl KbdOut {
         Ok(())
     }
 
+    // TrackPoint reports X and Y separately. Restrict each move to the
+    // connected run of displays along that axis, not the desktop bounding box.
+    // Display bounds and CGEvent locations use the same global coordinates.
+    fn trackpoint_bounded_target(
+        current: CGPoint,
+        dx: i64,
+        dy: i64,
+        bounds: &[CGRect],
+    ) -> Option<CGPoint> {
+        let horizontal = dx != 0;
+        let (along, across, delta) = if horizontal {
+            (current.x, current.y, dx)
+        } else {
+            (current.y, current.x, dy)
+        };
+
+        // Collect half-open intervals intersected by this horizontal or
+        // vertical line. Merge only overlapping or touching intervals.
+        let mut intervals: Vec<(CGFloat, CGFloat)> = bounds
+            .iter()
+            .filter_map(|rect| {
+                let x0 = rect.origin.x;
+                let y0 = rect.origin.y;
+                let x1 = x0 + rect.size.width;
+                let y1 = y0 + rect.size.height;
+                if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+                    return None;
+                }
+                if horizontal && across >= y0 && across < y1 {
+                    Some((x0, x1))
+                } else if !horizontal && across >= x0 && across < x1 {
+                    Some((y0, y1))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut merged: Option<(CGFloat, CGFloat)> = None;
+        for (lo, hi) in intervals {
+            match merged {
+                Some((start, end)) if lo <= end => {
+                    merged = Some((start, end.max(hi)));
+                }
+                Some((start, end)) if along >= start && along < end => {
+                    break;
+                }
+                _ => merged = Some((lo, hi)),
+            }
+        }
+        let (lo, hi) = merged?;
+        if along < lo || along >= hi {
+            return None;
+        }
+
+        // Stay on the last addressable logical point of this display run.
+        // Preserve a fractional starting position if it is already nearer
+        // the edge than one logical point (e.g. on a scaled display).
+        let upper = (hi - 1.0).max(lo).max(along);
+        let next = (along + delta as CGFloat).clamp(lo, upper);
+        Some(if horizontal {
+            CGPoint::new(next, current.y)
+        } else {
+            CGPoint::new(current.x, next)
+        })
+    }
+
     // Preserve native multi-click semantics for TrackPoint buttons.
     fn trackpoint_multiclick(
         &mut self,
@@ -1287,7 +1355,7 @@ impl KbdOut {
 
                         let now = Instant::now();
 
-                        let current = match self.trackpoint_pos {
+                        let mut current = match self.trackpoint_pos {
                             Some((pos, time))
                                 if now.duration_since(time)
                                     < Duration::from_millis(100) => pos,
@@ -1297,10 +1365,37 @@ impl KbdOut {
                         let dx = if event.code == 48 { delta } else { 0 };
                         let dy = if event.code == 49 { delta } else { 0 };
 
-                        let target = CGPoint::new(
-                            current.x + dx as CGFloat,
-                            current.y + dy as CGFloat,
-                        );
+                        // Never cache coordinates outside the active display area.
+                        // Read the current layout to support monitor hotplug,
+                        // rotation, negative origins and display gaps.
+                        let bounds: Vec<CGRect> = match CGDisplay::active_displays() {
+                            Ok(ids) => ids.into_iter()
+                                .map(|id| CGDisplay::new(id).bounds())
+                                .collect(),
+                            Err(_) => {
+                                self.trackpoint_pos = None;
+                                return Ok(());
+                            }
+                        };
+                        let target = match Self::trackpoint_bounded_target(
+                            current, dx, dy, &bounds,
+                        ) {
+                            Some(target) => target,
+                            None => {
+                                // A cached point can become invalid when the
+                                // display layout changes. Resync from macOS.
+                                current = Self::make_event()?.location();
+                                match Self::trackpoint_bounded_target(
+                                    current, dx, dy, &bounds,
+                                ) {
+                                    Some(target) => target,
+                                    None => {
+                                        self.trackpoint_pos = None;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        };
 
                         let pressed =
                             Self::pressed_buttons() | self.trackpoint_buttons as usize;
@@ -1323,10 +1418,12 @@ impl KbdOut {
                         })?;
 
                         mouse.set_integer_value_field(
-                            EventField::MOUSE_EVENT_DELTA_X, dx
+                            EventField::MOUSE_EVENT_DELTA_X,
+                            (target.x - current.x).round() as i64,
                         );
                         mouse.set_integer_value_field(
-                            EventField::MOUSE_EVENT_DELTA_Y, dy
+                            EventField::MOUSE_EVENT_DELTA_Y,
+                            (target.y - current.y).round() as i64,
                         );
 
                         mouse.post(CGEventTapLocation::HID);
